@@ -1,0 +1,38 @@
+# Copy this file to terraform.tfvars and update with your values
+
+# Required Variables
+domain_name        = "example.com"
+letsencrypt_email = "admin@example.com"
+
+# Cloud Provider Selection (aws, azure, digitalocean)
+cloud_provider = "aws"
+
+# Common Variables
+# subdomain         = "n8n"
+# key_pair_name     = "n8n-keypair"
+# ssh_cidr          = "0.0.0.0/0"  # Restrict this for better security
+# instance_name     = "n8n-server"
+# environment       = "production"
+
+# AWS-specific Variables (when cloud_provider = "aws")
+# aws_region        = "us-east-1"
+# instance_type     = "t2.micro"
+# ebs_volume_size   = 30
+# ami_id            = ""      # Leave empty for latest Amazon Linux 2
+# vpc_id            = ""      # Leave empty for default VPC
+
+# Azure-specific Variables (when cloud_provider = "azure")
+# azure_region      = "East US"
+# azure_vm_size     = "Standard_B1s"
+# azure_disk_size   = 30
+
+# DigitalOcean-specific Variables (when cloud_provider = "digitalocean")
+# do_region         = "nyc1"
+# do_droplet_size   = "s-1vcpu-1gb"
+# do_droplet_image  = "ubuntu-20-04-x64"
+# do_volume_size    = 25
+
+# DNS Configuration
+# dns_ttl           = 300
+# create_root_record = false
+# create_www_record  = false

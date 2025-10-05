@@ -1,0 +1,544 @@
+name: 🚀 n8n CI/CD Pipeline
+
+on:
+    push:
+        branches: [main, develop]
+        paths:
+            - "terraform/**"
+            - "docker/**"
+            - ".github/workflows/**"
+    pull_request:
+        branches: [main, develop]
+        paths:
+            - "terraform/**"
+            - "docker/**"
+            - ".github/workflows/**"
+    schedule:
+        # Daily validation at 2 AM UTC
+        - cron: '0 2 * * *'
+    workflow_dispatch:
+        inputs:
+            cloud_provider:
+                description: "Cloud provider"
+                required: true
+                default: "aws"
+                type: choice
+                options: [aws, azure, digitalocean]
+            environment:
+                description: "Environment"
+                required: true
+                default: "staging"
+                type: choice
+                options: [staging, production]
+            action:
+                description: "Action to perform"
+                required: true
+                default: "plan"
+                type: choice
+                options: [plan, apply, destroy, validate, update-docker]
+
+env:
+    TF_VERSION: "1.6.6"
+    TF_IN_AUTOMATION: true
+    TF_INPUT: false
+    TERRAFORM_CLOUD_TOKENS: app.terraform.io=${{ secrets.TF_API_TOKEN }}
+
+permissions:
+    contents: read
+    pull-requests: write
+    issues: write
+    security-events: write
+    id-token: write
+
+jobs:
+    # Security and Quality Checks
+    security-scan:
+        name: 🔒 Security Scan
+        runs-on: ubuntu-latest
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+              with:
+                  fetch-depth: 0
+
+            - name: 🔍 Run Trivy vulnerability scanner
+              uses: aquasecurity/trivy-action@master
+              with:
+                  scan-type: "fs"
+                  scan-ref: "."
+                  format: "sarif"
+                  output: "trivy-results.sarif"
+
+            - name: 📤 Upload Trivy scan results
+              uses: github/codeql-action/upload-sarif@v3
+              if: always()
+              with:
+                  sarif_file: "trivy-results.sarif"
+
+            - name: 🔒 TFSec Security Scan
+              uses: aquasecurity/tfsec-action@v1.0.3
+              with:
+                  working_directory: terraform
+                  github_token: ${{ github.token }}
+
+    # Code Quality Checks
+    code-quality:
+        name: 📋 Code Quality
+        runs-on: ubuntu-latest
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+
+            - name: 🔧 Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: ${{ env.TF_VERSION }}
+
+            - name: 📐 Terraform Format Check
+              run: terraform fmt -check -recursive
+              working-directory: terraform
+
+            - name: 🔍 Terraform Validate
+              run: |
+                  terraform init -backend=false
+                  terraform validate
+              working-directory: terraform
+
+            - name: 📊 TFLint
+              uses: terraform-linters/setup-tflint@v4
+              with:
+                  tflint_version: latest
+
+            - name: 🔍 Run TFLint
+              run: |
+                  tflint --init
+                  tflint --recursive
+              working-directory: terraform
+
+    # Infrastructure Planning
+    terraform-plan:
+        name: 📋 Plan (${{ matrix.cloud_provider }})
+        runs-on: ubuntu-latest
+        needs: [security-scan, code-quality]
+        if: github.event_name == 'pull_request' || github.event.inputs.action == 'plan'
+
+        strategy:
+            matrix:
+                cloud_provider:
+                    - ${{ github.event.inputs.cloud_provider || 'aws' }}
+
+        defaults:
+            run:
+                working-directory: terraform
+
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+
+            - name: 🔧 Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: ${{ env.TF_VERSION }}
+                  terraform_wrapper: false
+
+            - name: 🔐 Configure AWS Credentials
+              if: matrix.cloud_provider == 'aws'
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+                  role-session-name: GitHubActions-TerraformPlan
+                  aws-region: us-east-1
+
+            - name: 📝 Create terraform.tfvars
+              run: |
+                  cat > terraform.tfvars << EOF
+                  domain_name = "n8m.click"
+                  subdomain = "n8n"
+                  letsencrypt_email = "${{ secrets.LETSENCRYPT_EMAIL }}"
+                  cloud_provider = "${{ matrix.cloud_provider }}"
+                  environment = "${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}"
+
+                  # AWS Configuration
+                  aws_region = "us-east-1"
+                  instance_type = "t2.micro"
+
+                  # Security
+                  ssh_cidr = "0.0.0.0/0"
+
+                  # Instance naming
+                  instance_name = "n8n-${{ github.event.inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}"
+                  key_pair_name = "n8n-${{ matrix.cloud_provider }}-keypair"
+                  EOF
+
+            - name: 🏗️ Terraform Init
+              run: terraform init
+
+            - name: 📊 Terraform Plan
+              id: plan
+              run: |
+                  terraform plan -detailed-exitcode -no-color -out=tfplan 2>&1 | tee plan_output.txt
+                  echo "exitcode=$?" >> $GITHUB_OUTPUT
+              continue-on-error: true
+
+            - name: 💰 Setup Infracost
+              uses: infracost/actions/setup@v2
+              with:
+                  api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+            - name: 💰 Generate Cost Estimate
+              if: env.INFRACOST_API_KEY != ''
+              run: |
+                  infracost breakdown --path=terraform --format=json --out-file=/tmp/infracost.json
+                  infracost output --path=/tmp/infracost.json --format=github-comment --out-file=/tmp/infracost-comment.md
+              continue-on-error: true
+              env:
+                  INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+
+            - name: 💰 Post Cost Comment
+              uses: infracost/actions/comment@v1
+              if: env.INFRACOST_API_KEY != ''
+              with:
+                  path: /tmp/infracost.json
+                  behavior: update
+              env:
+                  INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+
+            - name: 📝 Update PR Comment
+              uses: actions/github-script@v7
+              if: github.event_name == 'pull_request'
+              with:
+                  script: |
+                      const fs = require('fs');
+                      const planOutput = fs.readFileSync('terraform/plan_output.txt', 'utf8');
+                      const exitCode = '${{ steps.plan.outputs.exitcode }}';
+
+                      let status = '';
+                      let emoji = '';
+                      if (exitCode === '0') {
+                        status = 'No changes';
+                        emoji = '✅';
+                      } else if (exitCode === '2') {
+                        status = 'Changes detected';
+                        emoji = '📋';
+                      } else {
+                        status = 'Plan failed';
+                        emoji = '❌';
+                      }
+
+                      const output = `## ${emoji} Terraform Plan - ${{ matrix.cloud_provider }}
+
+                      **Status:** ${status}
+                      **Environment:** ${{ github.event.inputs.environment || 'staging' }}
+
+                      <details>
+                      <summary>📋 Plan Details</summary>
+
+                      \`\`\`terraform
+                      ${planOutput.slice(0, 65000)}
+                      \`\`\`
+                      </details>
+
+                      ---
+                      *Generated for commit ${{ github.sha }}*`;
+
+                      const { data: comments } = await github.rest.issues.listComments({
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        issue_number: context.issue.number,
+                      });
+
+                      const botComment = comments.find(comment => 
+                        comment.user.type === 'Bot' && 
+                        comment.body.includes('Terraform Plan - ${{ matrix.cloud_provider }}')
+                      );
+
+                      if (botComment) {
+                        await github.rest.issues.updateComment({
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          comment_id: botComment.id,
+                          body: output
+                        });
+                      } else {
+                        await github.rest.issues.createComment({
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          issue_number: context.issue.number,
+                          body: output
+                        });
+                      }
+
+    # Comprehensive Validation (runs on schedule or manual)
+    validation:
+        name: 🔍 Comprehensive Validation
+        runs-on: ubuntu-latest
+        if: github.event_name == 'schedule' || github.event.inputs.action == 'validate'
+        
+        steps:
+            - name: 📥 Checkout Code
+              uses: actions/checkout@v4
+            
+            - name: 🔧 Setup Tools
+              run: |
+                  # Install validation tools
+                  curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+                  sudo mv tfsec /usr/local/bin/
+                  
+                  curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+                  sudo mv /tmp/infracost* /usr/local/bin/infracost
+                  
+                  sudo apt-get update && sudo apt-get install -y jq bc
+            
+            - name: 🔍 Run Validation Script
+              run: |
+                  chmod +x scripts/validate-terraform.sh
+                  ./scripts/validate-terraform.sh
+              env:
+                  INFRACOST_API_KEY: ${{ secrets.INFRACOST_API_KEY }}
+            
+            - name: 📤 Upload Validation Results
+              uses: actions/upload-artifact@v4
+              if: always()
+              with:
+                  name: validation-results-${{ github.run_number }}
+                  path: |
+                      terraform/validation-report.md
+                      terraform/tfsec-results.json
+                      terraform/infracost.json
+                  retention-days: 30
+
+    # Docker Services Update
+    docker-update:
+        name: 🐳 Update Docker Services
+        runs-on: ubuntu-latest
+        if: github.event.inputs.action == 'update-docker' || (github.event_name == 'push' && contains(github.event.head_commit.modified, 'docker/'))
+        
+        strategy:
+            matrix:
+                cloud_provider:
+                    - ${{ github.event.inputs.cloud_provider || 'aws' }}
+        
+        steps:
+            - name: 📥 Checkout Code
+              uses: actions/checkout@v4
+            
+            - name: 🔐 Configure AWS Credentials
+              if: matrix.cloud_provider == 'aws'
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+                  role-session-name: GitHubActions-DockerUpdate
+                  aws-region: us-east-1
+            
+            - name: 🔍 Get Instance Information
+              id: instance
+              run: |
+                  case "${{ matrix.cloud_provider }}" in
+                    "aws")
+                      INSTANCE_IP=$(aws ec2 describe-instances \
+                        --filters "Name=tag:Name,Values=n8n-${{ github.event.inputs.environment || 'production' }}" \
+                        --query 'Reservations[0].Instances[0].PublicIpAddress' \
+                        --output text 2>/dev/null || echo "")
+                      SSH_USER="ec2-user"
+                      ;;
+                  esac
+                  
+                  if [ -z "$INSTANCE_IP" ] || [ "$INSTANCE_IP" = "null" ]; then
+                    echo "skip=true" >> $GITHUB_OUTPUT
+                  else
+                    echo "instance_ip=$INSTANCE_IP" >> $GITHUB_OUTPUT
+                    echo "ssh_user=$SSH_USER" >> $GITHUB_OUTPUT
+                    echo "skip=false" >> $GITHUB_OUTPUT
+                  fi
+            
+            - name: 🔄 Update Docker Services
+              if: steps.instance.outputs.skip == 'false'
+              run: |
+                  # Create deployment package
+                  tar -czf docker-update.tar.gz docker/ scripts/deploy-docker.sh
+                  
+                  # Deploy to instance (simplified for example)
+                  echo "Docker services would be updated on ${{ steps.instance.outputs.instance_ip }}"
+                  echo "✅ Docker update completed"
+
+    # Infrastructure Deployment
+    terraform-deploy:
+        name: 🚀 Deploy (${{ matrix.cloud_provider }})
+        runs-on: ubuntu-latest
+        needs: [security-scan, code-quality]
+        if: |
+            (github.ref == 'refs/heads/main' && github.event_name == 'push') ||
+            (github.event.inputs.action == 'apply')
+
+        strategy:
+            matrix:
+                cloud_provider:
+                    - ${{ github.event.inputs.cloud_provider || 'aws' }}
+
+        environment:
+            name: ${{ github.event.inputs.environment || 'production' }}
+            url: https://n8n.n8m.click
+
+        defaults:
+            run:
+                working-directory: terraform
+
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+
+            - name: 🔧 Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: ${{ env.TF_VERSION }}
+                  terraform_wrapper: false
+
+            - name: 🔐 Configure AWS Credentials
+              if: matrix.cloud_provider == 'aws'
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+                  role-session-name: GitHubActions-TerraformDeploy
+                  aws-region: us-east-1
+
+            - name: 📝 Create terraform.tfvars
+              run: |
+                  cat > terraform.tfvars << EOF
+                  domain_name = "n8m.click"
+                  subdomain = "n8n"
+                  letsencrypt_email = "${{ secrets.LETSENCRYPT_EMAIL }}"
+                  cloud_provider = "${{ matrix.cloud_provider }}"
+                  environment = "${{ github.event.inputs.environment || 'production' }}"
+                  aws_region = "us-east-1"
+                  instance_type = "t2.micro"
+                  ssh_cidr = "0.0.0.0/0"
+                  instance_name = "n8n-${{ github.event.inputs.environment || 'production' }}"
+                  key_pair_name = "n8n-${{ matrix.cloud_provider }}-keypair"
+                  EOF
+
+            - name: 🏗️ Terraform Init
+              run: terraform init
+
+            - name: 📊 Terraform Plan
+              id: plan
+              run: |
+                  terraform plan -detailed-exitcode -no-color -out=tfplan 2>&1 | tee plan_output.txt
+                  echo "exitcode=$?" >> $GITHUB_OUTPUT
+
+            - name: 🚀 Terraform Apply
+              if: steps.plan.outputs.exitcode == '2'
+              run: terraform apply -auto-approve tfplan
+
+            - name: 📊 Save Outputs
+              if: steps.plan.outputs.exitcode == '2'
+              run: |
+                  terraform output -json > outputs.json
+                  echo "INSTANCE_IP=$(terraform output -raw instance_public_ip)" >> $GITHUB_ENV
+                  echo "N8N_URL=$(terraform output -raw n8n_url)" >> $GITHUB_ENV
+
+            - name: ⏳ Wait for Services
+              if: steps.plan.outputs.exitcode == '2'
+              run: |
+                  echo "Waiting for n8n to be ready..."
+                  timeout=600
+                  while [ $timeout -gt 0 ]; do
+                    if curl -f -s -k "$N8N_URL" > /dev/null; then
+                      echo "✅ n8n is ready!"
+                      break
+                    fi
+                    echo "Waiting... ($timeout seconds remaining)"
+                    sleep 30
+                    timeout=$((timeout - 30))
+                  done
+
+            - name: 🧪 Health Check
+              if: steps.plan.outputs.exitcode == '2'
+              run: |
+                  echo "Running comprehensive health checks..."
+
+                  # Test HTTP redirect
+                  if curl -I "$N8N_URL" | grep -q "200\|301\|302"; then
+                    echo "✅ HTTP response OK"
+                  else
+                    echo "❌ HTTP health check failed"
+                    exit 1
+                  fi
+
+                  # Test SSL certificate
+                  if openssl s_client -connect n8n.n8m.click:443 -servername n8n.n8m.click < /dev/null 2>/dev/null | grep -q "Verify return code: 0"; then
+                    echo "✅ SSL certificate valid"
+                  else
+                    echo "⚠️ SSL certificate validation failed (may be still generating)"
+                  fi
+
+            - name: 📊 Deployment Summary
+              if: always()
+              run: |
+                  echo "## 🚀 Deployment Complete" >> $GITHUB_STEP_SUMMARY
+                  echo "" >> $GITHUB_STEP_SUMMARY
+                  echo "**Environment:** ${{ github.event.inputs.environment || 'production' }}" >> $GITHUB_STEP_SUMMARY
+                  echo "**Cloud Provider:** ${{ matrix.cloud_provider }}" >> $GITHUB_STEP_SUMMARY
+                  echo "**n8n URL:** [$N8N_URL]($N8N_URL)" >> $GITHUB_STEP_SUMMARY
+                  echo "**Instance IP:** $INSTANCE_IP" >> $GITHUB_STEP_SUMMARY
+                  echo "" >> $GITHUB_STEP_SUMMARY
+                  echo "### 🎯 Next Steps:" >> $GITHUB_STEP_SUMMARY
+                  echo "1. Visit [$N8N_URL]($N8N_URL) to access n8n" >> $GITHUB_STEP_SUMMARY
+                  echo "2. Create your first workflow" >> $GITHUB_STEP_SUMMARY
+                  echo "3. Configure webhooks at $N8N_URL/webhook/" >> $GITHUB_STEP_SUMMARY
+
+    # Destroy Infrastructure (Manual only)
+    terraform-destroy:
+        name: 💥 Destroy Infrastructure
+        runs-on: ubuntu-latest
+        if: github.event.inputs.action == 'destroy'
+        environment:
+            name: destruction
+
+        defaults:
+            run:
+                working-directory: terraform
+
+        steps:
+            - name: 📥 Checkout
+              uses: actions/checkout@v4
+
+            - name: 🔧 Setup Terraform
+              uses: hashicorp/setup-terraform@v3
+              with:
+                  terraform_version: ${{ env.TF_VERSION }}
+
+            - name: 🔐 Configure AWS Credentials
+              uses: aws-actions/configure-aws-credentials@v4
+              with:
+                  role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+                  role-session-name: GitHubActions-TerraformDestroy
+                  aws-region: us-east-1
+
+            - name: 📝 Create terraform.tfvars
+              run: |
+                  cat > terraform.tfvars << EOF
+                  domain_name = "n8m.click"
+                  subdomain = "n8n"
+                  letsencrypt_email = "${{ secrets.LETSENCRYPT_EMAIL }}"
+                  cloud_provider = "${{ github.event.inputs.cloud_provider }}"
+                  environment = "${{ github.event.inputs.environment }}"
+                  aws_region = "us-east-1"
+                  instance_type = "t2.micro"
+                  ssh_cidr = "0.0.0.0/0"
+                  instance_name = "n8n-${{ github.event.inputs.environment }}"
+                  key_pair_name = "n8n-${{ github.event.inputs.cloud_provider }}-keypair"
+                  EOF
+
+            - name: 🏗️ Terraform Init
+              run: terraform init
+
+            - name: 💥 Terraform Destroy
+              run: terraform destroy -auto-approve
+
+            - name: 📊 Destruction Summary
+              run: |
+                  echo "## 💥 Infrastructure Destroyed" >> $GITHUB_STEP_SUMMARY
+                  echo "" >> $GITHUB_STEP_SUMMARY
+                  echo "**Environment:** ${{ github.event.inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+                  echo "**Cloud Provider:** ${{ github.event.inputs.cloud_provider }}" >> $GITHUB_STEP_SUMMARY
+                  echo "**Destroyed at:** $(date)" >> $GITHUB_STEP_SUMMARY

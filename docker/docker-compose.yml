@@ -1,0 +1,162 @@
+version: '3.8'
+
+services:
+  traefik:
+    image: traefik:v3.1
+    container_name: traefik
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./letsencrypt:/letsencrypt
+    environment:
+      - TRAEFIK_LOG_LEVEL=${TRAEFIK_LOG_LEVEL:-INFO}
+    labels:
+      - "traefik.enable=true"
+      # Dashboard (optional, disabled by default for security)
+      - "traefik.http.routers.dashboard.rule=Host(`traefik.${DOMAIN}`) && (PathPrefix(`/api`) || PathPrefix(`/dashboard`))"
+      - "traefik.http.routers.dashboard.tls=true"
+      - "traefik.http.routers.dashboard.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.dashboard.service=api@internal"
+    networks:
+      - n8n-network
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  n8n:
+    image: n8nio/n8n:1.63.4  # Use specific version for stability
+    container_name: n8n
+    restart: unless-stopped
+    user: "1000:1000"  # Run as non-root user
+    environment:
+      # Basic n8n configuration
+      - N8N_HOST=${SUBDOMAIN}.${DOMAIN}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=https
+      - WEBHOOK_URL=https://${SUBDOMAIN}.${DOMAIN}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY}
+      
+      # Database configuration (using SQLite by default)
+      - DB_TYPE=sqlite
+      - DB_SQLITE_DATABASE=/home/node/.n8n/database.sqlite
+      - DB_SQLITE_VACUUM_ON_STARTUP=true
+      
+      # Security settings (2025 best practices)
+      - N8N_SECURE_COOKIE=true
+      - N8N_COOKIES_SAME_SITE=strict
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=true
+      - N8N_DISABLE_PRODUCTION_MAIN_PROCESS=false
+      
+      # Performance settings
+      - N8N_PAYLOAD_SIZE_MAX=16
+      - N8N_METRICS=true
+      - N8N_CONCURRENCY_PRODUCTION_LIMIT=10
+      - EXECUTIONS_DATA_PRUNE=true
+      - EXECUTIONS_DATA_MAX_AGE=168  # 7 days
+      
+      # Timezone
+      - GENERIC_TIMEZONE=UTC
+      - TZ=UTC
+      
+      # Logging
+      - N8N_LOG_LEVEL=info
+      - N8N_LOG_OUTPUT=console
+      
+      # Optional: Basic auth (uncomment to enable)
+      # - N8N_BASIC_AUTH_ACTIVE=true
+      # - N8N_BASIC_AUTH_USER=admin
+      # - N8N_BASIC_AUTH_PASSWORD=your-secure-password
+      
+      # Optional: SMTP configuration for notifications
+      # - N8N_EMAIL_MODE=smtp
+      # - N8N_SMTP_HOST=smtp.gmail.com
+      # - N8N_SMTP_PORT=587
+      # - N8N_SMTP_USER=your-email@gmail.com
+      # - N8N_SMTP_PASS=your-app-password
+      # - N8N_SMTP_SENDER=your-email@gmail.com
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - /opt/n8n/data:/home/node/.n8n:rw
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.routers.n8n.rule=Host(`${SUBDOMAIN}.${DOMAIN}`)"
+      - "traefik.http.routers.n8n.tls=true"
+      - "traefik.http.routers.n8n.tls.certresolver=letsencrypt"
+      - "traefik.http.services.n8n.loadbalancer.server.port=5678"
+      
+      # Security headers
+      - "traefik.http.middlewares.n8n-headers.headers.customrequestheaders.X-Forwarded-Proto=https"
+      - "traefik.http.middlewares.n8n-headers.headers.customrequestheaders.X-Forwarded-For="
+      - "traefik.http.middlewares.n8n-headers.headers.customresponseheaders.X-Frame-Options=DENY"
+      - "traefik.http.middlewares.n8n-headers.headers.customresponseheaders.X-Content-Type-Options=nosniff"
+      - "traefik.http.middlewares.n8n-headers.headers.customresponseheaders.Referrer-Policy=strict-origin-when-cross-origin"
+      - "traefik.http.routers.n8n.middlewares=n8n-headers"
+    networks:
+      - n8n-network
+    depends_on:
+      - traefik
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5678/healthz || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # Optional: Watchtower for automatic updates
+  watchtower:
+    image: containrrr/watchtower:latest
+    container_name: watchtower
+    restart: unless-stopped
+    environment:
+      - WATCHTOWER_CLEANUP=true
+      - WATCHTOWER_POLL_INTERVAL=86400  # Check daily
+      - WATCHTOWER_INCLUDE_STOPPED=true
+      - WATCHTOWER_REVIVE_STOPPED=false
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - n8n-network
+    profiles:
+      - watchtower  # Only start if explicitly enabled
+
+  # Optional: Backup service
+  backup:
+    image: alpine:latest
+    container_name: n8n-backup
+    restart: "no"
+    environment:
+      - BACKUP_RETENTION_DAYS=7
+    volumes:
+      - n8n_data:/data:ro
+      - ./backups:/backups
+    command: |
+      sh -c '
+        apk add --no-cache tar gzip
+        DATE=$$(date +%Y%m%d_%H%M%S)
+        tar -czf /backups/n8n_backup_$$DATE.tar.gz -C /data .
+        find /backups -name "n8n_backup_*.tar.gz" -mtime +$$BACKUP_RETENTION_DAYS -delete
+        echo "Backup completed: n8n_backup_$$DATE.tar.gz"
+      '
+    networks:
+      - n8n-network
+    profiles:
+      - backup  # Only start if explicitly enabled
+
+volumes:
+  n8n_data:
+    driver: local
+
+networks:
+  n8n-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
